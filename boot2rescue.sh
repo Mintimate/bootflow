@@ -121,8 +121,8 @@ BootFlow | boot2rescue.sh
   bash boot2rescue.sh dd LINK 5G       ISO: reserve 5 GiB temporarily; OS gets the rest
   bash boot2rescue.sh alpine           Add the legacy Alpine entry (edits GRUB)
 
-Whole-disk IMG/RAW/DD and single-disk TAR, optionally gzip/xz/bzip2:
-  Stream, verify, ask once for the target, then DD and read the result back.
+Whole-disk IMG/RAW/QCOW2/DD and single-disk TAR, optionally gzip/xz/bzip2:
+  Stream or unpack directly, verify, ask once, then DD and read back.
 Installer ISO:
   Reserve the last 5G by default. Install to the remaining bounded area.
   After test boot, remove the temporary volume and grow eligible ext4 roots.
@@ -131,7 +131,8 @@ Installer ISO:
   --target DEVICE     Required if multiple disks are present
   --sha256 HEX        Trusted SHA-256 of the original download (recommended)
   --md5 HEX           Optional ISO transfer check when only legacy MD5 is published
-  --format raw|iso    For URLs without a recognizable suffix
+  --format raw|qcow2|iso
+                      For URLs without a recognizable suffix
   --boot-size 5G      Temporary ISO drive only. M/G/T mean MiB/GiB/TiB
   --workdir DIR       Use a separate volume instead of reserving cloud disk space
   --keep-free         Leave temporary space unallocated after cleanup
@@ -377,7 +378,8 @@ summary() {
     printf 'Firmware: %s | Tools: %s | Guest: %s MiB\n' "$FIRMWARE" "$TOOLS" "$RAM"
 }
 image_kind() {
-    local url=$1 suffix
+    local url=$1 suffix fmt=$FORMAT
+    if [[ $fmt == qcow2 ]]; then fmt=raw; fi
     [[ $url == /* || $url =~ ^https://[^/?#[:space:]]+[^[:space:]]*$ ]] || die 'Use an absolute file path or a direct HTTPS URL.'
     [[ $url != *[[:cntrl:]]* ]] || die 'Invalid URL or path.'
     if [[ $url == https://* ]]; then
@@ -389,14 +391,16 @@ image_kind() {
     suffix=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]')
     case $suffix in
         *.iso) KIND=iso ;;
-        *.img|*.raw|*.dd|*.tar|*.tar.gz|*.tar.xz|*.tar.bz2|*.tgz|*.txz|*.tbz2|\
-        *.img.gz|*.img.xz|*.img.bz2|*.raw.gz|*.raw.xz|*.raw.bz2|*.dd.gz|*.dd.xz|*.dd.bz2) KIND=raw ;;
-        *.qcow*|*.vhd*|*.vmdk|*.zip|*.iso.*|*.zst) die 'Unsupported container. Supply a raw disk image or a bootable ISO.' ;;
-        *) KIND=${FORMAT:-auto} ;;
+        *.img|*.raw|*.dd|*.qcow2|*.tar|*.tar.gz|*.tar.xz|*.tar.bz2|*.tgz|*.txz|*.tbz2|\
+        *.img.gz|*.img.xz|*.img.bz2|*.raw.gz|*.raw.xz|*.raw.bz2|\
+        *.dd.gz|*.dd.xz|*.dd.bz2|*.qcow2.gz|*.qcow2.xz|*.qcow2.bz2) KIND=raw ;;
+        *.qcow|*.qcow.*|*.vhd*|*.vmdk|*.zip|*.iso.*|*.zst)
+            die 'Unsupported container. Supply a raw/qcow2 disk image or a bootable ISO.' ;;
+        *) KIND=${fmt:-auto} ;;
     esac
-    [[ $KIND == raw || $KIND == iso ]] || die 'Unknown filename. Specify --format raw or --format iso.'
-    [[ -z $FORMAT || $FORMAT == "$KIND" ]] || die 'File extension and --format disagree.'
-    if [[ $KIND == raw && $ISO_FLAGS == 1 ]]; then die 'A raw disk defines its own size. Omit the size and ISO-only options.'; fi
+    [[ $KIND == raw || $KIND == iso ]] || die 'Unknown filename. Specify --format raw, --format qcow2, or --format iso.'
+    [[ -z $fmt || $fmt == "$KIND" ]] || die 'File extension and --format disagree.'
+    if [[ $KIND == raw && $ISO_FLAGS == 1 ]]; then die 'A disk image defines its own size. Omit the size and ISO-only options.'; fi
 }
 choose_target() {
     [[ -n $TARGET ]] && return 0
@@ -593,10 +597,10 @@ preflight() {
     if [[ -n $WORK ]]; then check_workspace; fi
     if [[ $KIND == raw ]]; then
         require python3 unlink rmdir
-        python3 -I -S -c 'import bz2, gzip, lzma, tarfile, sys;sys.exit(sys.version_info < (3, 8))' ||
+        python3 -I -S -c 'import bz2, gzip, lzma, tarfile, zlib, sys;sys.exit(sys.version_info < (3, 8))' ||
             die 'Python 3.8+ with standard compression modules is required.'
         lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,MOUNTPOINTS "$TARGET"
-        printf 'CHECK OK. Raw disk -> %s (%s bytes). No partition sizing or QEMU.\n' "$TARGET" "$TOTAL"
+        printf 'CHECK OK. Whole-disk image -> %s (%s bytes). No partition sizing or QEMU.\n' "$TARGET" "$TOTAL"
         say 'The full image and its geometry are checked by dd before the write prompt.'
         return
     fi
@@ -1419,10 +1423,17 @@ raw_source() {
         cat -- "$RAW_SOURCE"
     fi
 }
+raw_input() {
+    if [[ $RAW_SOURCE == /* && -f $RAW_SOURCE ]]; then
+        "$@" <"$RAW_SOURCE"
+    else
+        raw_source | "$@"
+    fi
+}
 raw_filter() {
     # fd 3 carries data, not code. Never extract archive paths or run a guest.
     python3 -I -S - "$1" "$JOB" "$TOTAL" "$EXPECT" 3<&0 <<'PY'
-import bz2, gzip, hashlib, io, lzma, os, struct, sys, tarfile
+import bz2, gzip, hashlib, io, lzma, os, stat, struct, sys, tarfile, zlib
 from pathlib import Path
 
 action, directory, capacity, expected = sys.argv[1:]
@@ -1450,7 +1461,176 @@ class Meter(io.RawIOBase):
             source_digest.update(memoryview(buf)[:n])
         return n
 
-def disk_stream(src, hashes):
+class StreamWindow:
+    # Bounded lookback window for streamed qcow2 images (e.g. compressed
+    # clusters sharing a 512-byte sector). Regular files use os.pread instead.
+    def __init__(self, src, fd=None, window=16 * 1024 * 1024):
+        self.src = src
+        self.fd = fd
+        self.window = window
+        self.buf = bytearray()
+        self.base = 0
+        self.eof = False
+
+    def _fill(self, end):
+        while self.base + len(self.buf) < end and not self.eof:
+            want = min(max(65536, end - (self.base + len(self.buf))), chunk)
+            part = self.src.read(want)
+            if not part:
+                self.eof = True
+                break
+            self.buf.extend(part)
+            if len(self.buf) > self.window + chunk:
+                drop = len(self.buf) - self.window
+                del self.buf[:drop]
+                self.base += drop
+
+    def read_at(self, off, length, allow_short=False):
+        if self.fd is not None:
+            data = bytearray()
+            while len(data) < length:
+                part = os.pread(self.fd, length - len(data), off + len(data))
+                if not part:
+                    break
+                data.extend(part)
+            require(len(data) == length or (allow_short and len(data) > 0),
+                    'Truncated qcow2 cluster')
+            return bytes(data)
+        require(off >= self.base,
+                'Non-sequential qcow2 layout: pass --workdir or a local file')
+        self._fill(off + length)
+        rel = off - self.base
+        avail = max(0, len(self.buf) - rel)
+        if avail < length:
+            require(allow_short and self.eof and avail > 0, 'Truncated qcow2 stream')
+            return bytes(self.buf[rel:rel + avail])
+        return bytes(self.buf[rel:rel + length])
+
+    def finish(self):
+        while self.src.read(chunk):
+            pass
+
+class Qcow2Stream:
+    # Standalone read-only qcow2 v2/v3 decoder. Refuses external backing/data
+    # files, encryption and unknown incompatible feature bits.
+    def __init__(self, src, max_bytes, fd=None):
+        self.win = StreamWindow(src, fd=fd)
+        hdr = self.win.read_at(0, 512)
+        (magic, ver, back_off, back_sz, cbits, vsize, crypt,
+         l1_sz, l1_off, _roff, _rcls, snaps, _soff) = struct.unpack('>4sIQIIQIIQQIIQ', hdr[:72])
+        require(magic == b'QFI\xfb' and ver in (2, 3), 'Unsupported qcow2 version')
+        require(back_off == 0 and back_sz == 0, 'Refusing qcow2 with backing file')
+        require(crypt == 0, 'Refusing encrypted qcow2')
+        require(9 <= cbits <= 21, 'Invalid qcow2 cluster size')
+        require(vsize >= 1024**2 and vsize % 512 == 0, 'Invalid qcow2 disk size')
+        require(vsize <= max_bytes, 'Unpacked image exceeds the target')
+        incompat = 0
+        comp_type = 0
+        if ver == 3:
+            incompat, _compat, _auto, _rord, hlen = struct.unpack('>QQQII', hdr[72:104])
+            require(104 <= hlen <= (1 << cbits) and hlen % 8 == 0, 'Invalid qcow2 header length')
+            require((incompat & 0x04) == 0, 'Refusing qcow2 with external data file')
+            require((incompat & 0x02) == 0, 'Corrupt qcow2 image')
+            require((incompat & ~0x09) == 0, 'Unsupported qcow2 incompatible features')
+            if hlen > 104:
+                comp_type = hdr[104]
+            if (incompat & 0x08) == 0:
+                require(comp_type == 0, 'Unexpected qcow2 compression type')
+        require(comp_type == 0, 'Unsupported qcow2 compression (only deflate/zlib is supported)')
+        self.ver = ver
+        self.cbits = cbits
+        self.csize = 1 << cbits
+        self.vsize = vsize
+        self.l2_len = self.csize // 8
+        need_clusters = (vsize + self.csize - 1) // self.csize
+        need_l1 = (need_clusters + self.l2_len - 1) // self.l2_len
+        require(need_l1 <= l1_sz <= 8 * 1024 * 1024, 'Invalid qcow2 L1 table size')
+        require(l1_off >= self.csize and l1_off % 512 == 0, 'Invalid qcow2 L1 offset')
+        l1_raw = self.win.read_at(l1_off, need_l1 * 8)
+        self.l1 = struct.unpack('>%dQ' % need_l1, l1_raw)
+        self.x = 62 - (cbits - 8)
+        self.coff_mask = (1 << self.x) - 1
+        self.csec_mask = (1 << (cbits - 8)) - 1
+        self.zeros = b'\x00' * self.csize
+        self.l1_idx = 0
+        self.l2_idx = 0
+        self.l2 = None
+        self.emitted = 0
+        self.pending = bytearray()
+
+    def _next_cluster(self):
+        if self.emitted >= self.vsize:
+            return b''
+        if self.l2 is None:
+            l1_e = self.l1[self.l1_idx]
+            require((l1_e & 0x7f000000000001ff) == 0, 'Invalid qcow2 L1 entry')
+            l2_off = l1_e & 0x00fffffffffffe00
+            if l2_off == 0:
+                self.zero_rem = min(self.vsize - self.emitted, self.l2_len * self.csize)
+                self.l2 = False
+            else:
+                require(l2_off >= self.csize and l2_off % self.csize == 0, 'Unaligned qcow2 L2 offset')
+                l2_raw = self.win.read_at(l2_off, self.csize)
+                self.l2 = struct.unpack('>%dQ' % self.l2_len, l2_raw)
+                self.l2_idx = 0
+        if self.l2 is False:
+            take = min(chunk, self.zero_rem)
+            self.zero_rem -= take
+            self.emitted += take
+            if self.zero_rem == 0:
+                self.l2 = None
+                self.l1_idx += 1
+            return b'\x00' * take
+        l2_e = self.l2[self.l2_idx]
+        self.l2_idx += 1
+        if self.l2_idx >= self.l2_len:
+            self.l2 = None
+            self.l1_idx += 1
+        take = min(self.csize, self.vsize - self.emitted)
+        if l2_e & (1 << 62):
+            require((l2_e & (1 << 63)) == 0, 'Invalid compressed qcow2 L2 entry')
+            coff = l2_e & self.coff_mask
+            require(coff >= self.csize, 'Invalid compressed qcow2 cluster offset')
+            nb_csec = ((l2_e >> self.x) & self.csec_mask) + 1
+            clen = nb_csec * 512 - (coff & 511)
+            cdata = self.win.read_at(coff, clen, allow_short=True)
+            dec = zlib.decompressobj(-15)
+            out = dec.decompress(cdata, self.csize)
+            if len(out) < self.csize:
+                out += dec.flush(self.csize - len(out))
+            require(len(out) == self.csize, 'Decompressed qcow2 cluster size mismatch')
+            data = out[:take]
+        else:
+            require((l2_e & 0x3f000000000001fe) == 0, 'Invalid standard qcow2 L2 entry')
+            if self.ver == 2:
+                require((l2_e & 1) == 0, 'Unexpected qcow2 v2 zero flag')
+            coff = l2_e & 0x00fffffffffffe00
+            if (l2_e & 1) or coff == 0:
+                data = self.zeros[:take]
+            else:
+                require(coff >= self.csize and coff % self.csize == 0, 'Unaligned qcow2 cluster offset')
+                data = self.win.read_at(coff, take)
+        self.emitted += take
+        return data
+
+    def read(self, size):
+        while len(self.pending) < size and self.emitted < self.vsize:
+            part = self._next_cluster()
+            if not part:
+                break
+            self.pending.extend(part)
+        if not self.pending and self.emitted >= self.vsize:
+            self.win.finish()
+            return b''
+        out = bytes(self.pending[:size])
+        del self.pending[:size]
+        if not self.pending and self.emitted >= self.vsize:
+            self.win.finish()
+        return out
+
+def disk_stream(src, hashes, fd=None):
+    if src.peek(4)[:4] == b'QFI\xfb':
+        src = Qcow2Stream(src, limit, fd=fd)
     total = 0
     first = None
     while True:
@@ -1492,16 +1672,20 @@ def disk_stream(src, hashes):
 
 def parse():
     require(action in ('probe','emit'), 'Invalid operation')
+    seek_fd = 3 if stat.S_ISREG(os.fstat(3).st_mode) else None
     incoming = io.BufferedReader(Meter(os.fdopen(3,'rb',buffering=0)), 128*1024)
     header = incoming.peek(12)[:12]
     stream = incoming
     if header.startswith(b'\x1f\x8b'):
         stream = gzip.GzipFile(fileobj=incoming, mode='rb')
+        seek_fd = None
     elif header.startswith(b'\xfd7zXZ\x00'):
         stream = lzma.LZMAFile(incoming)
+        seek_fd = None
     elif header.startswith(b'BZh'):
         stream = bz2.BZ2File(incoming)
-    payload = io.BufferedReader(stream, 128*1024)
+        seek_fd = None
+    payload = stream if stream is incoming else io.BufferedReader(stream, 128*1024)
     with (work/'blocks').open('rb' if writing else 'xb') as hashes:
         if payload.peek(512)[257:262] == b'ustar':
             result = None
@@ -1512,12 +1696,13 @@ def parse():
                     require(member.isreg() and result is None, 'Need one regular disk in tar')
                     require(0 < member.size <= limit, 'Invalid archive member length')
                     with archive.extractfile(member) as img:
-                        result = disk_stream(img,hashes)
+                        buffered = io.BufferedReader(img, 128*1024)
+                        result = disk_stream(buffered, hashes)
             require(result is not None,'Empty tar archive')
             while payload.read(chunk):
                 pass
         else:
-            result = disk_stream(payload,hashes)
+            result = disk_stream(payload, hashes, fd=seek_fd)
     origin = source_digest.hexdigest()
     require(not expected or origin == expected.lower(), 'Download SHA-256 mismatch')
     meta = '%d %s %s %s\n' % (*result, disk_digest.hexdigest(), origin)
@@ -1528,13 +1713,13 @@ def parse():
 
 try:
     parse()
-except (ValueError, OSError, EOFError, lzma.LZMAError, tarfile.TarError) as err:
+except (ValueError, OSError, EOFError, lzma.LZMAError, tarfile.TarError, zlib.error) as err:
     sys.exit('BootFlow: '+str(err))
 PY
 }
 
 raw_transfer() {
-    raw_source | raw_filter emit |
+    raw_input raw_filter emit |
         dd of="$1" bs=4M iflag=fullblock conv=fsync,notrunc status=progress
 }
 raw_job() {
@@ -1550,7 +1735,7 @@ raw_job() {
         say 'Streaming twice: first verify and measure, then write only matching blocks.'
     fi
     say 'Checking the whole image. Nothing has been written to the target.'
-    raw_source | raw_filter probe
+    raw_input raw_filter probe
     read -r bytes SCHEME dg srcdg <"$JOB/metadata"
     [[ $bytes =~ ^[1-9][0-9]{0,15}$ && $dg =~ ^[0-9a-f]{64}$ && $srcdg =~ ^[0-9a-f]{64}$ ]] ||
         die 'No usable disk metadata.'
