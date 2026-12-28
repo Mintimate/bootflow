@@ -57,7 +57,7 @@ Stop if you see no script checksum. The marker identifies features. Verify the s
 bash boot2rescue.sh dd
 ```
 
-1. Paste a direct HTTPS URL from a trusted source or enter an absolute local file path. Input is hidden to protect signed links.
+1. Paste a direct HTTPS URL from a trusted source or enter an absolute local file path. Input is hidden to protect signed links. If VNC drops the initial `h`, test the console with a public example URL after the command exits. The prompt ignores surrounding spaces on an HTTPS URL. Do not echo a signed link.
 2. For an installation ISO, press Enter to use a temporary **5G** installer or specify a different size. A whole disk image skips this prompt.
 3. Check the selected device, total capacity, allocation and device number before confirming. If multiple disks are possible, use `--target` to select one.
 
@@ -82,6 +82,8 @@ As the install proceeds, BootFlow asks you to type a few keywords step by step. 
 | `BOOTED` | Confirm the OS booted on its own; only then is the temporary area removed |
 | `CLEAR STAGE …` | Remove the temporary installer and return space on eligible layouts. Type the full line shown, including the device name and number |
 | `GROWN` / `DONE` | Size returned to the OS / everything finished; safe to exit rescue |
+
+**The boot test passed but I cannot connect.** Check the provider console first. You may need to start the server manually. If Linux boots without an IP address, use VNC to run `ip -br addr` and `ip -br link`. The name and address inside the temporary VM may differ from the real interface. On systems using [ifupdown](https://manpages.debian.org/trixie/ifupdown/interfaces.5.en.html), check the activation and DHCP entries in `/etc/network/interfaces` against the actual interface name. Other network managers use different settings. BootFlow leaves the guest network configuration unchanged.
 
 ### Example with a 40G drive
 
@@ -138,6 +140,10 @@ Two streaming passes avoid holding the image in RAM. The first checks geometry a
 
 Check the current phase and disk activity. The printed workspace contains a `log` directory. Stop on unexplained errors. Do not remove locks to force a rerun. Restore the verified backup only after all writes have stopped.
 
+**An ISO download can fail before the installer starts.** For a transient interruption BootFlow tries up to two more times. With a trusted `--sha256` it can request the remaining bytes and verify the entire file before installation. With no SHA-256, or if the server rejects a range, it restarts the download from byte zero. A download retry never recreates the temporary disk. This applies only to staged ISO downloads.
+
+If all attempts fail, keep the rescue session open. Record the retained workspace and wait for the process to stop. Use the recovery arguments below with `--retry-installer` only if the original apt workspace and mounts are intact, the original ISO is complete, and you have a trusted digest. The script rechecks device identity under lock. A guest log without the original OS mapping blocks recovery. Restore the backup if uncertain.
+
 **Continue within one rescue session.** For an inspected single-disk ISO installation with the apt overlay and both original mappings still present, wait until the original process has exited. Verify the guest and all workspace files. Pass `--resume DIRECTORY --target DEVICE --sha256 DIGEST` to `dd`, using the original ISO hash and the same `--boot-size` if nondefault. This resumes inspection without formatting or launching the installer again. Lost mounts, ambiguous UUIDs or a missing original lock stop recovery. Confirm with `RESUME`.
 
 **Restart a failed installer.** Add `--retry-installer` to the recovery arguments only in the same rescue session, after the old process has stopped. The retained ISO must still match its SHA-256. A normal `--resume` only resumes inspection. You can request a different guest RAM size with `--memory`. Restarting requires the explicit `RETRY INSTALLER` target confirmation and may overwrite the OS area. Do not use it to recover space after a successful installation.
@@ -156,7 +162,7 @@ The offline tests use ordinary files in a test directory only; they never touch 
 ```bash
 bash -n boot2rescue.sh
 shellcheck boot2rescue.sh
-python3 tests/test_boot2rescue.py
+python3 -B -m unittest discover -s tests -v
 ```
 
 </details>

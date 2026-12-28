@@ -290,6 +290,15 @@ setup_options() {
         interactive=1
         if [[ ${TERM-} == linux ]]; then prompt_line IMAGE 'Image URL (HTTPS)'
         else prompt_line IMAGE '粘贴镜像直链（HTTPS）'; fi
+        # Trim padding only for pasted HTTPS URLs, never paths or command-line arguments.
+        # A few remote consoles can drop the first keystroke. Do not guess an address.
+        local pasted
+        pasted=${IMAGE#"${IMAGE%%[! ]*}"}
+        pasted=${pasted%"${pasted##*[! ]}"}
+        case $pasted in
+            https://*) IMAGE=$pasted ;;
+            ttps://*) die 'Missing initial h in HTTPS. Check VNC paste with a public example before retrying.' ;;
+        esac
     fi
     image_kind "$IMAGE"
     [[ -z $TARGET || $TARGET == /dev/* ]] || die 'Select a whole /dev/... device.'
@@ -864,6 +873,68 @@ prepare_tools() {
     QEMU_BIN=$(tool sh -c 'command -v "$1"' sh "$QEMU")
     [[ $QEMU_BIN == /* ]] || die '未找到 QEMU 可执行文件。'
 }
+# Fetch a staged installer, never a raw disk stream. Only combine byte
+# ranges when the caller supplied a trusted SHA-256 for the *whole* file.
+fetch_installer_iso() {
+    local limit=$1 dest=$DATA/source.iso n code size prev status
+    local -a transfer=(--output "$dest")
+    [[ ! -e $dest && ! -L $dest ]] || die 'Unexpected installer file.'
+    for n in 1 2 3; do
+        workspace_guard
+        if status=$(
+            # Old curl versions check only the announced Content-Length.
+            # Also bound writes on chunked/partial responses, in this process only.
+            set +o posix
+            prev=$(ulimit -Sf) || exit 1
+            if [[ $prev == unlimited ]] || (( prev > limit / 1024 )); then
+                ulimit -Sf "$((limit/1024))" || exit 1
+            fi
+            # Handle retries here. Some curl builds mask a short read with --retry.
+            curl -q --globoff --proto '=https' --proto-redir '=https' --fail --location --write-out '%{http_code}' \
+                --connect-timeout 30 --speed-limit 1 --speed-time 120 \
+                --max-filesize "$limit" "${transfer[@]}" -- "$IMAGE"
+        ); then
+            if (( ${#transfer[@]} > 2 )); then
+                [[ $status == 206 ]] || die 'Expected a partial HTTPS response.'
+            else
+                [[ $status == 200 ]] || die 'Expected a full HTTPS response.'
+            fi
+            [[ -f $dest && ! -L $dest && -s $dest ]] || die 'Empty installer download.'
+            return 0
+        else
+            code=$?
+        fi
+        (( n < 3 )) || return "$code"
+        case $code in
+            18|28|52|55|56|92) ;;  # Partial file, timeout or interrupted transfer.
+            22) case $status in
+                    408|500|502|503|504) ;;
+                    416) (( ${#transfer[@]} > 2 )) || return "$code"; code=33 ;;
+                    *) return "$code" ;;
+                esac ;;
+            33) (( ${#transfer[@]} > 2 )) || return "$code" ;;  # Server refused a range.
+            *) return "$code" ;;    # e.g. invalid TLS, HTTP error or full disk.
+        esac
+        workspace_guard
+        transfer=(--output "$dest")
+        size=0
+        if [[ -e $dest || -L $dest ]]; then
+            [[ -f $dest && ! -L $dest && -O $dest && $(stat -Lc %h -- "$dest") == 1 ]] ||
+                die 'Unsafe installer file after interrupted transfer.'
+            size=$(stat -Lc %s -- "$dest")
+            (( size < limit )) || return "$code"
+        fi
+        if [[ -n $EXPECT ]] && (( size > 0 && code != 33 )); then
+            transfer+=(--continue-at -)
+            say "ISO transfer interrupted. Continuing at byte $size; the full SHA-256 must match."
+        else
+            if (( size > 0 )); then : >"$dest"; fi
+            say 'ISO transfer interrupted. Downloading the ISO again from byte zero.'
+        fi
+        sleep "$n"
+    done
+}
+
 prepare_job() {
     PHASE='scratch'
     if [[ $ZSIZE != off ]]; then
@@ -903,8 +974,7 @@ prepare_job() {
     if [[ $IMAGE == /* ]]; then
         cp -- "$IMAGE" "$DATA/source.iso"
     else
-        curl -q --globoff --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
-            --connect-timeout 30 --max-filesize "$limit" --output "$DATA/source.iso" -- "$IMAGE"
+        fetch_installer_iso "$limit"
     fi
     if [[ -n $EXPECT ]]; then
         printf '%s  %s\n' "$EXPECT" "$DATA/source.iso" | sha256sum -c -
@@ -1335,6 +1405,7 @@ finish_iso() {
         swapoff "$ZDEV"; zramctl --reset "$ZDEV"; ZDEV=''
     fi
     lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS "$TARGET"
+    say 'First boot: verify the network interface and IP in the server console. They can differ from QEMU.'
     say 'DONE. Exit rescue mode and boot the real disk.'
 }
 # Bounded-memory raw path. The rescue system has very little RAM. A first pass
@@ -1547,19 +1618,28 @@ load_workspace() {
         path=${path%/loop}
         HEAD_DEV=/dev/${path##*/}
     done
-    [[ -n $HEAD_DEV ]] || die 'The original OS mapping is gone.'
-    head_guard
+    local proof=$JOB/log/install.log
+    if [[ -n $HEAD_DEV ]]; then
+        head_guard
+    else
+        (( RETRY_MEDIA )) || die "Missing OS mapping."
+        [[ ! -e $proof && ! -L $proof && ! -e $JOB/log/test.log && ! -L $JOB/log/test.log ]] || die "Previous guest log found without OS mapping."
+        proof=$JOB/log/apt.log
+        disk_guard
+        workspace_guard
+        space "$JOB" "$((64*MIB))"
+    fi
     BOX=$JOB/root; INNER=/bootflow; DATA=$BOX$INNER; LOG=$JOB/log
     same "$(findmnt -n -o FSTYPE -M "$BOX")" overlay 'Retained toolbox'
     [[ $(findmnt -n -o OPTIONS -M "$BOX") == *"upperdir=$JOB/upper,"* ]] ||
         die 'Toolbox no longer matches the retained installer.'
     root_id=$(findmnt -n -o ID -T "$BOX")
-    for path in "$DATA" "$DATA/source.iso" "$LOG" "$LOG/install.log"; do
+    for path in "$DATA" "$DATA/source.iso" "$LOG" "$proof"; do
         same "$(readlink -f -- "$path")" "$path" 'Unsafe workspace link'
         [[ -O $path && ! -L $path ]] || die 'Untrusted retained files.'
     done
     same "$(findmnt -n -o ID -T "$DATA/source.iso")" "$root_id" 'Retained ISO filesystem'
-    [[ -f $DATA/source.iso && -f $LOG/install.log && ! -e $JOB/guest && ! -L $JOB/guest ]] ||
+    [[ -f $DATA/source.iso && -f $proof && ! -e $JOB/guest && ! -L $JOB/guest ]] ||
         die 'Missing ISO or incomplete guest cleanup.'
     for part in dev dev/pts dev/shm sys proc run/udev; do
         mountpoint -q "$BOX/$part" && [[ /$part -ef $BOX/$part ]] || die "Missing original bind: $part"
@@ -1573,7 +1653,7 @@ resume_install() {
     PHASE=recovery
     load_workspace
     same "$STAGE_UUID" "$old_uuid" 'Original installer'
-    same "$HEAD_DEV" "$old_head" 'Original target'
+    [[ $RETRY_MEDIA == 1 && -z $old_head && -z $HEAD_DEV ]] || same "$HEAD_DEV" "$old_head" 'Original target'
     if (( RETRY_MEDIA )); then
         say "Restart installer from the verified ISO. The $(human_size "$HEAD") OS area may be overwritten."
         confirm 'RETRY INSTALLER'
@@ -1616,8 +1696,15 @@ probe_repair_root() {
 
 retry_media() {
     PHASE=installer
-    head_guard
-    detach_loop "$HEAD_DEV";HEAD_DEV=''
+    check_source
+    if [[ -n $HEAD_DEV ]]; then
+        head_guard
+        detach_loop "$HEAD_DEV"; HEAD_DEV=""
+    else
+        [[ -n $RESUME && $RETRY_MEDIA == 1 && -n $EXPECT ]] || die "Unverified ISO."
+        workspace_guard
+        disk_guard
+    fi
     map_head install
     guest install
 }
