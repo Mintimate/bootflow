@@ -265,13 +265,7 @@ prompt_line() {
     local line
     [[ -t 0 && -t 1 ]] || die 'An interactive console is required.'
     printf '%s > ' "$2" >/dev/tty
-    if [[ $1 == IMAGE ]]; then
-        printf '(hidden) ' >/dev/tty
-        IFS= read -rs line </dev/tty || die 'Input cancelled.'
-        printf '\n' >/dev/tty
-    else
-        IFS= read -r line </dev/tty || die 'Input cancelled.'
-    fi
+    IFS= read -r line </dev/tty || die 'Input cancelled.'
     printf -v "$1" '%s' "$line"
 }
 setup_options() {
@@ -1417,17 +1411,21 @@ finish_iso() {
 # the second pass. A local file or --workdir avoids a second HTTPS transfer.
 raw_source() {
     if [[ $RAW_SOURCE == https://* ]]; then
+        local -a progress=(--silent --show-error)
+        if [[ ${1:-} == progress ]]; then progress=(); fi
         curl -q --globoff --proto '=https' --proto-redir '=https' --fail --location \
-            --silent --show-error --connect-timeout 30 -- "$RAW_SOURCE"
+            "${progress[@]}" --connect-timeout 30 --speed-limit 1 --speed-time 120 -- "$RAW_SOURCE"
     else
         cat -- "$RAW_SOURCE"
     fi
 }
 raw_input() {
+    local mode=''
+    if [[ $1 == --progress ]]; then mode=progress; shift; fi
     if [[ $RAW_SOURCE == /* && -f $RAW_SOURCE ]]; then
         "$@" <"$RAW_SOURCE"
     else
-        raw_source | "$@"
+        raw_source "$mode" | "$@"
     fi
 }
 raw_filter() {
@@ -1728,14 +1726,16 @@ raw_job() {
     JOB=$(mktemp -d "${WORK:-/run}/bootflow.XXXXXXXX")
     RAW_SOURCE=$IMAGE
     if [[ -n $WORK && $IMAGE == https://* ]]; then
-        say 'Downloading once into the independent workspace.'
-        raw_source >"$JOB/source"
+        say 'Downloading image into the independent workspace...'
+        raw_source progress >"$JOB/source"
         RAW_SOURCE=$JOB/source
+        say 'Verifying image geometry and checksums (read-only, disk untouched)...'
     elif [[ $IMAGE == https://* ]]; then
-        say 'Streaming twice: first verify and measure, then write only matching blocks.'
+        say 'Pass 1/2: downloading and verifying image (read-only, disk untouched)...'
+    else
+        say 'Verifying image geometry and checksums (read-only, disk untouched)...'
     fi
-    say 'Checking the whole image. Nothing has been written to the target.'
-    raw_input raw_filter probe
+    raw_input --progress raw_filter probe
     read -r bytes SCHEME dg srcdg <"$JOB/metadata"
     [[ $bytes =~ ^[1-9][0-9]{0,15}$ && $dg =~ ^[0-9a-f]{64}$ && $srcdg =~ ^[0-9a-f]{64}$ ]] ||
         die 'No usable disk metadata.'
@@ -1751,6 +1751,7 @@ raw_job() {
     acquire_lock
     disk_guard
     PHASE=raw-write
+    say "Writing verified image to $TARGET..."
     HEAD_DEV=$(losetup --find --show --offset 0 --sizelimit "$bytes" "$TARGET")
     loop_guard "$HEAD_DEV" 0 "$bytes"
     quiet_device "$HEAD_DEV"; disk_guard

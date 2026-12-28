@@ -62,7 +62,7 @@ Launch (pass `--sha256 <HEX>` whenever you have an official checksum):
 bash boot2rescue.sh dd
 ```
 
-Paste a direct **HTTPS URL** (or absolute local path) and press Enter. Input is hidden to protect signed URLs; leading/trailing spaces on HTTPS URLs are trimmed automatically.
+Paste a direct **HTTPS URL** (or absolute local path) and press Enter. Leading/trailing spaces on HTTPS URLs are trimmed automatically.
 
 ---
 
